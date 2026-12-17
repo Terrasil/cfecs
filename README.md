@@ -25,7 +25,7 @@ The implementation uses typed structure-of-arrays columns, dynamic archetypes, c
 Add the `include` directory to the compiler's include paths.
 
 ```cpp
-#include <cfecs/ECS.hpp>
+#include <cfecs/cfecs.hpp>
 
 struct Position { float x{}, y{}; };
 struct Velocity { float x{}, y{}; };
