@@ -1,6 +1,6 @@
-## ECS
+# CFECS
 
-ECS is a general-purpose header-only C++26 Entity Component System library focused on cache efficiency, low memory overhead and fast single-threaded execution.
+CFECS (Cache-Friendly Entity Component System) is a general-purpose header-only C++26 Entity Component System library focused on cache efficiency, low memory overhead and fast single-threaded execution.
 
 The implementation uses typed structure-of-arrays columns, dynamic archetypes, constrained templates, cached queries and specialized storage policies. It uses standard C++ containers and the standard allocator, with no external dependencies and no required RTTI.
 
@@ -25,9 +25,7 @@ The implementation uses typed structure-of-arrays columns, dynamic archetypes, c
 Add the `include` directory to the compiler's include paths.
 
 ```cpp
-#include <te/ecs/ECS.hpp>
-
-namespace ecs = te::ecs;
+#include <cfecs/ECS.hpp>
 
 struct Position { float x{}, y{}; };
 struct Velocity { float x{}, y{}; };
@@ -35,8 +33,8 @@ struct Health { int value{100}; };
 struct Dead {};
 
 int main() {
-    ecs::World world;
-    world.register_component<Dead>(ecs::Storage::Tag);
+    cfecs::World world;
+    world.register_component<Dead>(cfecs::Storage::Tag);
 
     auto entity = world.create(Position{1, 2}, Velocity{3, 4});
     world.emplace<Health>(entity, 100);
@@ -87,7 +85,7 @@ Register an explicit policy before first use of a type in that world. Policies a
 ### Bulk Operations
 
 ```cpp
-std::vector<ecs::Entity> entities(100000);
+std::vector<cfecs::Entity> entities(100000);
 world.bulk_create<Position>(entities);
 world.bulk_add<Velocity, Health>(entities);
 world.bulk_remove<Velocity, Health>(entities);
@@ -101,7 +99,7 @@ When a batch covers a complete dense table in its current row order, both tables
 ```cpp
 auto query = world.query<Position, const Velocity>();
 query.each([](Position& p, const Velocity& v) { p.x += v.x; });
-query.each_filtered(ecs::Types<Dead>{}, ecs::Types<const Health>{},
+query.each_filtered(cfecs::Types<Dead>{}, cfecs::Types<const Health>{},
     [](Position& p, const Velocity& v, const Health* hp) {
         if (hp && hp->value > 0) p.y += v.y;
     });
@@ -137,6 +135,16 @@ References, pointers and spans to Dense, Sparse and Sidecar data can be invalida
 
 ### Status and Limitations
 
-This version adds general-purpose batch operations and expanded API semantics while retaining standard containers and the existing architecture. It remains experimental, not a feature-complete drop-in replacement for EnTT or Flecs. No integrated lifecycle event/observer facility, component enable/disable state, built-in relationships, owning groups or dependency scheduler is provided. System IDs are not recycled. Whole-table migration applies only to compatible complete batches; mixed/subset batches use the generic path. Cross-world handle checking is not automatic. Tests do not establish absence of defects or maximum performance on other platforms.
+The implementation uses optimized bulk initialization, whole-table transfer and Sidecar bitmap iteration while retaining standard containers and the existing architecture. It remains experimental, not a feature-complete drop-in replacement for EnTT or Flecs. No integrated lifecycle event/observer facility, component enable/disable state, built-in relationships, owning groups or dependency scheduler is provided. System IDs are not recycled. Whole-table migration applies only to compatible complete batches; mixed/subset batches use the generic path. Cross-world handle checking is not automatic. Tests do not establish absence of defects or maximum performance on other platforms.
 
 The target standard is C++26. The verified GCC build uses GCC 14.2 in `-std=c++2c` mode (partial C++26 implementation), with constrained templates, concepts, fold expressions and typed specialization. Full C++26 conformance, GCC 16.2, MSVC and MinGW/Windows require further validation. No custom allocator or explicit SIMD intrinsics are required.
+
+### Compiler Optimization
+
+Dense queries use typed contiguous component columns. Callback types and component packs are resolved at compile time, so simple callbacks can be inlined and auto-vectorized. The compiler may emit runtime alias checks when needed. Use `const` for read-only component arguments, `each` rather than `each_entity` when entity handles are not needed, and `chunks` for explicit contiguous-span processing. No architecture-specific intrinsics, alignment promises, aliasing promises or permissive floating-point pragmas are imposed by the library.
+
+For the development baseline, use `-std=c++2c -O3 -march=native` with GCC (or equivalent options for the actual deployment target). Add `-flto=auto` if link-time optimization is appropriate. `-ftree-reassoc`, loop vectorization and SLP vectorization are enabled at `-O3` in the tested GCC 14.2 build. For a compiler report, use `-fopt-info-vec-optimized -fopt-info-vec-missed`. Reassociation of floating-point expressions that changes rounding is not enabled by the library. Permissive FP flags must be chosen by the system author only when their numerical semantics allow it.
+
+Sidecar iteration uses standard unsigned bit arithmetic to clear the lowest contiguous run in a Sidecar presence bitmap without rebuilding its mask from two dependent shift counts. On x86-64 with BMI support, the compiler can select a lowest-set-bit instruction automatically. Bulk creation initializes compatible columns in one vector resize; nontrivial or potentially throwing construction retains the per-object path. Whole-table transfers use range insertion for eligible trivial copy/move types. The complete-table batch path compares full generational handles in current table order and falls back to general validation for other batches.
+
+Instruction-cost reference: [uops.info](https://uops.info/table.html). Instruction latency and throughput are processor-specific; benchmark with the target workload and CPU. Static instruction costs alone do not predict whole-ECS performance. C++26 reflection is not required by the implementation.

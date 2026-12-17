@@ -19,11 +19,11 @@
 #include <vector>
 
 #if defined(__GNUC__) || defined(__clang__)
-#define TE_ECS_INLINE [[gnu::always_inline]] inline
+#define CFECS_INLINE [[gnu::always_inline]] inline
 #else
-#define TE_ECS_INLINE inline
+#define CFECS_INLINE inline
 #endif
-namespace te::ecs {
+namespace cfecs {
 using Entity=std::uint64_t;
 using ComponentId=std::uint32_t;
 using SystemId=std::size_t;
@@ -62,13 +62,26 @@ template<class T> struct Column final:ColumnBase {
  std::vector<Value> values;
  void reserve(std::size_t n) override {reserve_more(values,n);}
  void append_move(ColumnBase& s,std::size_t r) noexcept override {values.emplace_back(std::move(static_cast<Column&>(s).values[r]));}
- void append_all(ColumnBase& s) noexcept override {auto& src=static_cast<Column&>(s).values;for(auto& x:src)values.emplace_back(std::move(x));}
+ void append_all(ColumnBase& s) noexcept override {
+  auto& src=static_cast<Column&>(s).values;
+  if constexpr(std::is_trivially_copyable_v<Value> && std::is_trivially_copy_constructible_v<Value> && std::is_trivially_copy_assignable_v<Value> && std::is_trivially_move_constructible_v<Value>) {
+   values.insert(values.end(),src.cbegin(),src.cend());
+  } else {
+   for(auto& x:src)values.emplace_back(std::move(x));
+  }
+ }
  void erase(std::size_t r) noexcept override {if(r+1!=values.size())values[r]=std::move(values.back());values.pop_back();}
  void pop() noexcept override {values.pop_back();}
  void clear() noexcept override {values.clear();}
  void compact() override {values.shrink_to_fit();}
  std::size_t bytes() const noexcept override {return sizeof(*this)+values.capacity()*sizeof(Value);}
  T* data() noexcept {if constexpr(dense_safe<T>)return values.data();else return nullptr;}
+ // Keep the throwing/nontrivial constructor path and its existing rollback order.
+ void append_default(std::size_t n,std::size_t& done) requires std::default_initializable<T> {
+  if constexpr(dense_safe<T> && std::is_trivially_copyable_v<T> && std::is_nothrow_default_constructible_v<T>){
+   values.resize(values.size()+n);done=n;
+  }else for(std::size_t j=0;j<n;++j){emplace();++done;}
+ }
  template<class... A> T& emplace(A&&...a){if constexpr(dense_safe<T>)return values.emplace_back(std::forward<A>(a)...);else return *values.emplace_back(std::make_unique<T>(std::forward<A>(a)...));}
 };
 struct SidecarBase {
@@ -129,7 +142,7 @@ template<class T,bool Stable> struct Sparse final:SparseBase {
 struct SignatureHash {std::size_t operator()(const std::vector<ComponentId>& s)const noexcept {std::size_t h=s.size();for(auto x:s)h^=std::size_t(x)+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);return h;}};
 }
 class World {
-public: using Entity=te::ecs::Entity;
+public: using Entity=cfecs::Entity;
 private:
  struct Meta {Storage storage;std::unique_ptr<detail::ColumnBase>(*make)();std::unique_ptr<detail::SparseBase> sparse;std::unique_ptr<detail::SidecarBase>(*make_side)(std::size_t);};
  struct Table;
@@ -209,7 +222,7 @@ public:
  template<Component... T> requires((std::default_initializable<T>&&...)&&unique_types<T...>) Entity create_default(){if constexpr(sizeof...(T)==0)return create();else {structural();auto& p=plan<T...>();return default_impl<T...>(p,std::index_sequence_for<T...>{});}}
 private:
  template<Component... T,std::size_t... I> Entity default_impl(Plan& p,std::index_sequence<I...>){auto& t=*p.table;t.reserve(t.entities.size()+1);auto i=allocate();std::size_t done=0;try{([&]{if(auto* c=p.columns[I])static_cast<detail::Column<T>*>(c)->emplace();++done;}(),...);}catch(...){for(std::size_t j=0;j<done;++j)if(p.columns[j])p.columns[j]->pop();rollback_id(i);throw;}records_[i].row=std::uint32_t(t.entities.size());records_[i].table=t.id;append_sides(t);t.entities.push_back(i);++live_;auto e=handle(i);if(!p.all_dense){try{([&]{if(!p.columns[I])non_dense_emplace<T>(*meta_[detail::id<T>()],e);}(),...);}catch(...){destroy(e);throw;}}return e;}
- template<Component... T,std::size_t... I> void bulk_dense(Plan& p,std::span<Entity> out,std::index_sequence<I...>){auto& t=*p.table;auto n=out.size();std::array<std::size_t,sizeof...(T)> counts{};try{([&]{auto& c=*static_cast<detail::Column<T>*>(p.columns[I]);for(std::size_t j=0;j<n;++j){c.emplace();++counts[I];}}(),...);}catch(...){for(std::size_t i=0;i<counts.size();++i)while(counts[i]){p.columns[i]->pop();--counts[i];}throw;}auto first=records_.size(),row=t.entities.size();records_.resize(first+n);t.entities.resize(row+n);for(std::size_t j=0;j<n;++j){auto i=std::uint32_t(first+j);records_[i]={std::uint32_t(row+j),t.id,0};t.entities[row+j]=i;out[j]=i;}live_+=n;}
+ template<Component... T,std::size_t... I> void bulk_dense(Plan& p,std::span<Entity> out,std::index_sequence<I...>){auto& t=*p.table;auto n=out.size();std::array<std::size_t,sizeof...(T)> counts{};try{([&]{auto& c=*static_cast<detail::Column<T>*>(p.columns[I]);c.append_default(n,counts[I]);}(),...);}catch(...){for(std::size_t i=0;i<counts.size();++i)while(counts[i]){p.columns[i]->pop();--counts[i];}throw;}auto first=records_.size(),row=t.entities.size();records_.resize(first+n);t.entities.resize(row+n);for(std::size_t j=0;j<n;++j){auto i=std::uint32_t(first+j);records_[i]={std::uint32_t(row+j),t.id,0};t.entities[row+j]=i;out[j]=i;}live_+=n;}
 public:
  void destroy(Entity e){structural();auto r=checked(e);auto i=idx(e);for(auto* p:sparse_)p->erase(i);erase_row(table(r),r.row);retire(i);}
  template<Component T,class... A> requires std::constructible_from<T,A&&...> T& emplace(Entity e,A&&...a){structural();auto i=idx(e);auto r=checked(e);auto& m=ensure<T>();if(m.storage==Storage::Sidecar)return side_emplace<T>(table(r),r.row,std::forward<A>(a)...);if(m.sparse){if(m.storage==Storage::Sparse){if constexpr(dense_safe<T>){T tmp(std::forward<A>(a)...);return sparse_emplace<T>(m,i,std::move(tmp));}}return sparse_emplace<T>(m,i,std::forward<A>(a)...);}auto& src=table(r);auto id=detail::id<T>();if(src.find(id))throw std::logic_error("component already present");auto& edge=transition(src,id,true);auto& dst=*edge.dst;prepare_sides(src,dst,r.row);if constexpr(!dense_safe<T>)throw std::logic_error("invalid dense storage");else {T tmp(std::forward<A>(a)...);dst.reserve(dst.entities.size()+1);auto* c=static_cast<detail::Column<T>*>(dst.columns[edge.pivot].get());auto& result=c->emplace(std::move(tmp));migrate<true>(src,edge,r.row);finish_move(i,src,dst,r.row);return result;}}
@@ -233,20 +246,20 @@ public:
  template<Component... T> requires(sizeof...(T)>0 && unique_types<T...> && (std::copy_constructible<T>&&...)) Entity clone(Entity e){if(!all_of<T...>(e))throw std::out_of_range("clone component absent");return create(get<T>(e)...);}
  void clear_components(Entity e){structural();auto r=checked(e);auto i=idx(e);auto& src=table(r);auto& dst=*tables_[0];if(&src!=&dst)dst.reserve(dst.entities.size()+1);for(auto* p:sparse_)p->erase(i);for(auto& [id,c]:src.sidecars)c->set(r.row,false);if(&src!=&dst)finish_move(i,src,dst,r.row);}
 private:
- Table* whole_table(std::span<const Entity> es){if(es.empty())return nullptr;auto& t=table(checked(es.front()));if(t.entities.size()!=es.size()||!t.sidecars.empty())return nullptr;for(std::size_t j=0;j<es.size();++j)if(t.entities[j]!=idx(es[j]))return nullptr;return &t;}
+ Table* whole_table(std::span<const Entity> es){if(es.empty())return nullptr;auto& t=table(checked(es.front()));if(t.entities.size()!=es.size()||!t.sidecars.empty())return nullptr;for(std::size_t j=0;j<es.size();++j)if(handle(t.entities[j])!=es[j])return nullptr;return &t;}
  void transfer_whole(Table& src,Table& dst)noexcept{auto n=src.entities.size(),base=dst.entities.size();std::size_t a=0,b=0;while(a<src.signature.size()&&b<dst.signature.size()){if(src.signature[a]<dst.signature[b])++a;else if(dst.signature[b]<src.signature[a])++b;else{dst.columns[b]->append_all(*src.columns[a]);++a;++b;}}for(std::size_t j=0;j<n;++j){auto id=src.entities[j];records_[id].table=dst.id;records_[id].row=std::uint32_t(base+j);dst.entities.push_back(id);}for(auto& c:src.columns)c->clear();src.entities.clear();}
- template<Component... T> bool bulk_add_whole(Table& src){std::array<ComponentId,sizeof...(T)> ids{(ensure<T>(),detail::id<T>())...};if(!((meta_[detail::id<T>()]->storage==Storage::Dense)&&...))return false;if((src.find(detail::id<T>())||...))return false;auto sig=src.signature;sig.insert(sig.end(),ids.begin(),ids.end());std::sort(sig.begin(),sig.end());auto& dst=*get_table(std::move(sig));if(!dst.sidecars.empty())return false;auto n=src.entities.size();dst.reserve(dst.entities.size()+n);std::array<detail::ColumnBase*,sizeof...(T)> cols{dst.find(detail::id<T>())...};std::array<std::size_t,sizeof...(T)> counts{};std::size_t k=0;try{([&]{auto j=k++;auto* c=static_cast<detail::Column<T>*>(cols[j]);for(std::size_t i=0;i<n;++i){c->emplace();++counts[j];}}(),...);}catch(...){for(std::size_t j=0;j<counts.size();++j)while(counts[j]){cols[j]->pop();--counts[j];}throw;}transfer_whole(src,dst);return true;}
+ template<Component... T> bool bulk_add_whole(Table& src){std::array<ComponentId,sizeof...(T)> ids{(ensure<T>(),detail::id<T>())...};if(!((meta_[detail::id<T>()]->storage==Storage::Dense)&&...))return false;if((src.find(detail::id<T>())||...))return false;auto sig=src.signature;sig.insert(sig.end(),ids.begin(),ids.end());std::sort(sig.begin(),sig.end());auto& dst=*get_table(std::move(sig));if(!dst.sidecars.empty())return false;auto n=src.entities.size();dst.reserve(dst.entities.size()+n);std::array<detail::ColumnBase*,sizeof...(T)> cols{dst.find(detail::id<T>())...};std::array<std::size_t,sizeof...(T)> counts{};std::size_t k=0;try{([&]{auto j=k++;auto* c=static_cast<detail::Column<T>*>(cols[j]);c->append_default(n,counts[j]);}(),...);}catch(...){for(std::size_t j=0;j<counts.size();++j)while(counts[j]){cols[j]->pop();--counts[j];}throw;}transfer_whole(src,dst);return true;}
  template<Component... T> bool bulk_remove_whole(Table& src){if(!(([&]{auto* m=existing<T>();return m&&m->storage==Storage::Dense;}())&&...))return false;std::array<ComponentId,sizeof...(T)> ids{detail::id<T>()...};auto sig=src.signature;std::erase_if(sig,[&](auto id){return std::find(ids.begin(),ids.end(),id)!=ids.end();});auto& dst=*get_table(std::move(sig));if(&src==&dst)return true;if(!dst.sidecars.empty())return false;dst.reserve(dst.entities.size()+src.entities.size());transfer_whole(src,dst);return true;}
 public:
- template<Component... T> requires(sizeof...(T)>0 && unique_types<T...> && (std::default_initializable<T>&&...)) void bulk_add(std::span<const Entity> es){structural();validate_batch(es);if(auto* t=whole_table(es);t&&bulk_add_whole<T...>(*t))return;for(auto e:es){if constexpr(sizeof...(T)>1 && (std::constructible_from<T,T&&>&&...)){if((!has<T>(e)&&...))emplace_many(e,T{}...);else (add<T>(e),...);}else (add<T>(e),...);}}
- template<Component... T> requires(sizeof...(T)>0 && unique_types<T...>) void bulk_remove(std::span<const Entity> es){structural();validate_batch(es);if(auto* t=whole_table(es);t&&bulk_remove_whole<T...>(*t))return;for(auto e:es)remove<T...>(e);}
+ template<Component... T> requires(sizeof...(T)>0 && unique_types<T...> && (std::default_initializable<T>&&...)) void bulk_add(std::span<const Entity> es){structural();if(auto* t=whole_table(es);t&&bulk_add_whole<T...>(*t))return;validate_batch(es);for(auto e:es){if constexpr(sizeof...(T)>1 && (std::constructible_from<T,T&&>&&...)){if((!has<T>(e)&&...))emplace_many(e,T{}...);else (add<T>(e),...);}else (add<T>(e),...);}}
+ template<Component... T> requires(sizeof...(T)>0 && unique_types<T...>) void bulk_remove(std::span<const Entity> es){structural();if(auto* t=whole_table(es);t&&bulk_remove_whole<T...>(*t))return;validate_batch(es);for(auto e:es)remove<T...>(e);}
  template<Component T> bool remove(Entity e){structural();auto r=checked(e);auto i=idx(e);auto& src=table(r);auto id=detail::id<T>();if(auto* c=src.side(id)){if(!c->has(r.row))return false;c->set(r.row,false);return true;}if(!src.find(id)){if(id<meta_.size()&&meta_[id]&&meta_[id]->sparse){auto& p=*meta_[id]->sparse;if(p.has(i)){p.erase(i);return true;}}return false;}auto& edge=transition(src,id,false);auto& dst=*edge.dst;prepare_sides(src,dst,r.row);dst.reserve(dst.entities.size()+1);migrate<false>(src,edge,r.row);finish_move(i,src,dst,r.row);return true;}
 
 private:
- template<Component T> TE_ECS_INLINE T* get_at(const Record& r,Table& t,std::uint32_t i){auto id=detail::id<T>();if constexpr(dense_safe<T>){if(auto* c=t.find(id))return static_cast<detail::Column<T>*>(c)->data()+r.row;}if constexpr(sidecar_safe<T>){if(auto* c=static_cast<detail::Sidecar<T>*>(t.side(id)))return c->has(r.row)?c->data()+r.row:nullptr;}if(id<meta_.size()&&meta_[id]&&meta_[id]->sparse)return sparse_get<T>(*meta_[id],i);return nullptr;}
+ template<Component T> CFECS_INLINE T* get_at(const Record& r,Table& t,std::uint32_t i){auto id=detail::id<T>();if constexpr(dense_safe<T>){if(auto* c=t.find(id))return static_cast<detail::Column<T>*>(c)->data()+r.row;}if constexpr(sidecar_safe<T>){if(auto* c=static_cast<detail::Sidecar<T>*>(t.side(id)))return c->has(r.row)?c->data()+r.row:nullptr;}if(id<meta_.size()&&meta_[id]&&meta_[id]->sparse)return sparse_get<T>(*meta_[id],i);return nullptr;}
  template<class T> static T& required(T* p){if(!p)throw std::out_of_range("component absent or invalid entity");return *p;}
 public:
- template<Component T> TE_ECS_INLINE T* try_get(Entity e){if(meta_.empty())return nullptr;auto i=idx(e);if(i>=records_.size())return nullptr;auto& r=records_[i];if(r.table==nil||r.generation!=std::uint32_t(e>>32))return nullptr;return get_at<T>(r,table(r),i);}
+ template<Component T> CFECS_INLINE T* try_get(Entity e){if(meta_.empty())return nullptr;auto i=idx(e);if(i>=records_.size())return nullptr;auto& r=records_[i];if(r.table==nil||r.generation!=std::uint32_t(e>>32))return nullptr;return get_at<T>(r,table(r),i);}
  template<Component A,Component B,Component... T> requires unique_types<A,B,T...> auto try_get(Entity e){auto i=idx(e);if(!valid(e))return std::tuple<A*,B*,T*...>{};auto& r=records_[i];auto& t=table(r);return std::tuple<A*,B*,T*...>{get_at<A>(r,t,i),get_at<B>(r,t,i),get_at<T>(r,t,i)...};}
  template<Component A,Component B,Component... T> requires unique_types<A,B,T...> auto get(Entity e){auto& r=checked(e);auto& t=table(r);auto i=idx(e);return std::tuple<A&,B&,T&...>{required(get_at<A>(r,t,i)),required(get_at<B>(r,t,i)),required(get_at<T>(r,t,i))...};}
  template<Component A,Component B,Component... T> requires unique_types<A,B,T...> auto get(Entity e)const{auto refs=const_cast<World*>(this)->template get<A,B,T...>(e);return std::apply([](auto&...v){return std::tuple<const A&,const B&,const T&...>{v...};},refs);}
@@ -263,11 +276,11 @@ public:
  template<class F> requires std::invocable<F&,Entity> void each_entity(F&& f)const{auto& self=const_cast<World&>(*this);Guard g(self);for(auto& t:tables_)for(auto i:t->entities)std::invoke(f,handle(i));}
  template<Component T> T& get_unchecked(Entity e){auto i=idx(e);auto& r=records_[i];return *get_at<T>(r,table(r),i);}
 
- template<Component T> TE_ECS_INLINE T& get(Entity e){auto* p=try_get<T>(e);if(!p)throw std::out_of_range("component absent or invalid entity");return *p;}
+ template<Component T> CFECS_INLINE T& get(Entity e){auto* p=try_get<T>(e);if(!p)throw std::out_of_range("component absent or invalid entity");return *p;}
  template<Component T> const T& get(Entity e)const{return const_cast<World*>(this)->get<T>(e);}
  template<Component... T> requires((std::default_initializable<T>&&...)&&unique_types<T...>) void bulk_create(std::span<Entity> out){structural();if(out.empty())return;auto& p=plan<T...>();auto& t=*p.table;if(out.size()>nil-records_.size())throw std::length_error("bulk capacity");detail::reserve_more(records_,records_.size()+out.size());t.reserve(t.entities.size()+out.size());if(p.all_dense&&free_==nil&&t.sidecars.empty()){bulk_dense<T...>(p,out,std::index_sequence_for<T...>{});return;}std::size_t done=0;try{for(auto& e:out){e=create_default<T...>();++done;}}catch(...){while(done)destroy(out[--done]);throw;}}
  void validate_batch(std::span<const Entity> es)const {for(auto e:es)if(!valid(e))throw std::out_of_range("invalid batch entity");if(std::is_sorted(es.begin(),es.end())){if(std::adjacent_find(es.begin(),es.end())!=es.end())throw std::invalid_argument("duplicate batch entity");return;}std::vector<Entity> ids(es.begin(),es.end());std::sort(ids.begin(),ids.end());if(std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::invalid_argument("duplicate batch entity");}
- void bulk_destroy(std::span<const Entity> es){structural();if(es.empty())return;auto r=checked(es.front());auto& t=table(r);bool whole=t.entities.size()==es.size()&&sparse_.empty();if(whole)for(std::size_t i=0;i<es.size();++i)if(!valid(es[i])||t.entities[i]!=idx(es[i])){whole=false;break;}if(!whole){validate_batch(es);for(auto e:es)destroy(e);return;}for(auto i:t.entities)retire(i);t.entities.clear();for(auto& c:t.columns)c->clear();for(auto& [id,c]:t.sidecars)c->clear();}
+ void bulk_destroy(std::span<const Entity> es){structural();if(es.empty())return;auto r=checked(es.front());auto& t=table(r);bool whole=t.entities.size()==es.size()&&sparse_.empty();if(whole)for(std::size_t i=0;i<es.size();++i)if(handle(t.entities[i])!=es[i]){whole=false;break;}if(!whole){validate_batch(es);for(auto e:es)destroy(e);return;}for(auto i:t.entities)retire(i);t.entities.clear();for(auto& c:t.columns)c->clear();for(auto& [id,c]:t.sidecars)c->clear();}
  template<class... T> requires(sizeof...(T)>0 && (Component<Base<T>>&&...) && (std::same_as<T,std::remove_reference_t<T>>&&...) && (!std::is_volatile_v<T>&&...) && unique_types<T...>) class Query {
   World& w;
   using Cols=std::tuple<detail::Column<Base<T>>*...>;
@@ -289,7 +302,8 @@ public:
    for(auto& match:matches){auto& t=*match.t;auto n=t.entities.size();if(!n)continue;
     if(!has_sparse){if(((std::get<I>(match.sides)&&!std::get<I>(match.sides)->count)||...))continue;auto ptr=std::tuple{raw<T>(std::get<I>(match.cols),std::get<I>(match.sides))...};auto emit=[&](std::size_t l,std::size_t r){loop<WithEntity>(w,t,f,l,r,std::get<I>(ptr)...);};
      if(((!std::get<I>(match.sides)||std::get<I>(match.sides)->count==n)&&...)){emit(0,n);continue;}
-     for(std::size_t k=0;k<(n+63)/64;++k){auto bits=(~std::uint64_t(0)&...&(std::get<I>(match.sides)?std::get<I>(match.sides)->bits[k]:~std::uint64_t(0)));if(k==(n-1)/64&&n%64)bits&=(std::uint64_t(1)<<(n%64))-1;if(bits==~std::uint64_t(0)){emit(k*64,k*64+64);continue;}while(bits){auto first=std::countr_zero(bits);auto len=std::countr_one(bits>>first);emit(k*64+first,k*64+first+len);if(len==64)break;bits&=~(((std::uint64_t(1)<<len)-1)<<first);}}
+     for(std::size_t k=0;k<(n+63)/64;++k){auto bits=(~std::uint64_t(0)&...&(std::get<I>(match.sides)?std::get<I>(match.sides)->bits[k]:~std::uint64_t(0)));if(k==(n-1)/64&&n%64)bits&=(std::uint64_t(1)<<(n%64))-1;if(bits==~std::uint64_t(0)){emit(k*64,k*64+64);continue;}while(bits){auto first=std::countr_zero(bits);auto len=std::countr_one(bits>>first);emit(k*64+first,k*64+first+len);// Adding the lowest set bit clears its entire consecutive run after AND.
+      bits&=bits+(bits&(std::uint64_t(0)-bits));}}
     }else{for(std::size_t r=0;r<n;++r){auto id=t.entities[r];auto ptr=std::tuple{at<T>(std::get<I>(match.cols),std::get<I>(match.sides),std::get<I>(meta),w,id,r)...};if((std::get<I>(ptr)&&...)){if constexpr(WithEntity)std::invoke(f,w.handle(id),*std::get<I>(ptr)...);else std::invoke(f,*std::get<I>(ptr)...);}}}
    }
   }
@@ -332,6 +346,6 @@ public:
  void flush(){structural();if(flushing_)throw std::logic_error("recursive flush");flushing_=true;auto n=deferred_.size();std::size_t done=0;try{while(done<n){auto f=std::move(deferred_[done++]);f(*this);}}catch(...){deferred_.erase(deferred_.begin(),deferred_.begin()+done);flushing_=false;throw;}deferred_.erase(deferred_.begin(),deferred_.begin()+done);flushing_=false;}
  std::size_t bytes()const noexcept{std::size_t n=sizeof(*this)+records_.capacity()*sizeof(Record)+tables_.capacity()*sizeof(void*)+meta_.capacity()*sizeof(void*)+plans_.capacity()*sizeof(void*)+sparse_.capacity()*sizeof(void*)+systems_.capacity()*sizeof(System)+system_order_.capacity()*sizeof(SystemId)+deferred_.capacity()*sizeof(std::move_only_function<void(World&)>);for(auto& m:meta_)if(m){n+=sizeof(Meta);if(m->sparse)n+=m->sparse->bytes();}for(auto& t:tables_){n+=sizeof(Table)+t->signature.capacity()*4+t->columns.capacity()*sizeof(void*)+t->entities.capacity()*4;for(auto& [id,e]:t->add)n+=sizeof(e);for(auto& [id,e]:t->remove)n+=sizeof(e);n+=(t->pack_add.size()+t->pack_remove.size())*(sizeof(std::size_t)+sizeof(Table*));for(auto& c:t->columns)n+=c->bytes();for(auto& [id,c]:t->sidecars)n+=c->bytes();}for(auto& p:plans_)if(p)n+=sizeof(Plan)+p->columns.capacity()*sizeof(void*);return n;}
 };
-} // namespace te::ecs
+} // namespace cfecs
 
-#undef TE_ECS_INLINE
+#undef CFECS_INLINE
